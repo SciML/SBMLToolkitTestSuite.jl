@@ -92,9 +92,10 @@ end
 function to_concentrations(sol, ml, res_df::DataFrame, ia::Dict)
     volumes = [1.0]
     sol_df = DataFrame(sol)
-    for sn in names(sol_df)[2:end]
-        if haskey(ml.species, sn[1:(end - 3)])
-            spec = ml.species[sn[1:(end - 3)]]
+    output_names = chopsuffix.(names(sol_df)[2:end], "(t)")
+    for sn in output_names
+        if haskey(ml.species, sn)
+            spec = ml.species[sn]
             comp = ml.compartments[spec.compartment]
             ic = spec.initial_concentration
             # isnothing(ic) || haskey(ia, sn[1:end-3]) ? push!(volumes, 1.) : push!(volumes, comp.size)
@@ -107,9 +108,17 @@ function to_concentrations(sol, ml, res_df::DataFrame, ia::Dict)
 
     idx = [sol.t[i] in res_df[:, 1] ? true : false for i in 1:length(sol.t)]
     sol_df = sol_df[idx, :]
-    rename!(sol_df, "timestamp" => "time")
-    rename!(sol_df, [rstrip(n, ['(', 't', ')']) for n in names(sol_df)])
+    rename!(sol_df, ["time"; output_names])
     return sol_df[:, [c for c in names(res_df) if c in names(sol_df)]]
+end
+
+function _matches_reference(sol_df::DataFrame, res_df::DataFrame)
+    reference_names = names(res_df)
+    names(sol_df) == reference_names || return false
+    sol_df.time == res_df.time || return false
+    return all(reference_names[2:end]) do name
+        isapprox(sol_df[!, name], res_df[!, name]; atol = 1.0e-9, rtol = 3.0e-2)
+    end
 end
 
 "plots the difference between the suites' reported solution and DiffEq's sol"
@@ -222,7 +231,7 @@ function verify_case(case::AbstractString, logdir::AbstractString; verbose::Bool
 
         solm = Matrix(sol_df)
         resm = Matrix(res_df[:, [c for c in names(sol_df) if c in names(res_df)]])
-        res = isapprox(solm, resm; atol = 1.0e-9, rtol = 3.0e-2)
+        res = _matches_reference(sol_df, res_df)
         res || verify_plot(case, sys, solm, resm, ts, logdir)
     catch e
         err = string(e)
