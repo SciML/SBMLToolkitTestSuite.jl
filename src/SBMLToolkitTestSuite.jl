@@ -3,7 +3,8 @@ module SBMLToolkitTestSuite
 using Catalyst: ReactionSystem
 using DataFrames: DataFrame, rename!
 using DelimitedFiles: readdlm, writedlm
-using ModelingToolkit: ODESystem, complete, equations
+using ModelingToolkit: AbstractSystem, ODESystem, bound_parameters, complete, equations,
+    observed, parameters
 using OrdinaryDiffEqRosenbrock: Rodas4, Rodas5
 using Plots: plot, plot!, savefig
 using SBML: readSBMLFromString, set_level_and_version
@@ -89,11 +90,27 @@ function setup_settings_txt(text::AbstractString)
     return result
 end
 
-function to_concentrations(sol, ml, res_df::DataFrame, ia::Dict)
+# `DataFrame(sol)` holds only the unknowns of the compiled system.
+function _add_eliminated_outputs!(sol_df::DataFrame, sol, sys::AbstractSystem, requested)
+    observed_names = Set(chopsuffix(string(eq.lhs), "(t)") for eq in observed(sys))
+    parameter_names = Set(string(p) for ps in (parameters(sys), bound_parameters(sys)) for p in ps)
+    for name in setdiff(requested, names(sol_df))
+        if name in observed_names
+            sol_df[!, name] = sol[Symbol(name)]
+        elseif name in parameter_names
+            sol_df[!, name] = fill(sol.ps[Symbol(name)], length(sol.t))
+        end
+    end
+    return sol_df
+end
+
+function to_concentrations(sol, ml, res_df::DataFrame, ia::Dict, sys = nothing)
     volumes = [1.0]
     sol_df = DataFrame(sol)
-    output_names = chopsuffix.(names(sol_df)[2:end], "(t)")
-    for sn in output_names
+    # The test suite heads the time column `time` in some cases and `Time` in others.
+    rename!(sol_df, [first(names(res_df)); chopsuffix.(names(sol_df)[2:end], "(t)")])
+    isnothing(sys) || _add_eliminated_outputs!(sol_df, sol, sys, names(res_df))
+    for sn in names(sol_df)[2:end]
         if haskey(ml.species, sn)
             spec = ml.species[sn]
             comp = ml.compartments[spec.compartment]
@@ -108,14 +125,13 @@ function to_concentrations(sol, ml, res_df::DataFrame, ia::Dict)
 
     idx = [sol.t[i] in res_df[:, 1] ? true : false for i in 1:length(sol.t)]
     sol_df = sol_df[idx, :]
-    rename!(sol_df, ["time"; output_names])
     return sol_df[:, [c for c in names(res_df) if c in names(sol_df)]]
 end
 
 function _matches_reference(sol_df::DataFrame, res_df::DataFrame)
     reference_names = names(res_df)
     names(sol_df) == reference_names || return false
-    sol_df.time == res_df.time || return false
+    sol_df[!, 1] == res_df[!, 1] || return false
     return all(reference_names[2:end]) do name
         isapprox(sol_df[!, name], res_df[!, name]; atol = 1.0e-9, rtol = 3.0e-2)
     end
@@ -170,7 +186,9 @@ function write_results(path::AbstractString, results::DataFrame)
     return path
 end
 
-function verify_case(case::AbstractString, logdir::AbstractString; verbose::Bool = true)
+function verify_case(
+        case::AbstractString, logdir::AbstractString; verbose::Bool = true, reader = read_case
+    )
     k = 0
     diffeq_retcode = :nothing
     expected_err = false
@@ -178,7 +196,7 @@ function verify_case(case::AbstractString, logdir::AbstractString; verbose::Bool
     err = ""
     try
         # Read case
-        sbml, settings, res_df = read_case(case)
+        sbml, settings, res_df = reader(case)
         # Read SBML
         checksupport_string(sbml)
         ml = readSBMLFromString(
@@ -226,7 +244,7 @@ function verify_case(case::AbstractString, logdir::AbstractString; verbose::Bool
         diffeq_retcode = sol.retcode
         k = successful_retcode(diffeq_retcode) ? 6 : k
 
-        sol_df = to_concentrations(sol, ml, res_df, ia)
+        sol_df = to_concentrations(sol, ml, res_df, ia, ssys)
         write_results(joinpath(logdir, "SBMLTk_" * case * ".csv"), sol_df)
 
         solm = Matrix(sol_df)
